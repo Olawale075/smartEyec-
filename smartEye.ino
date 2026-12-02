@@ -3,16 +3,16 @@
 #include <WebSocketsClient.h>
 #include <ArduinoJson.h>
 #include "DHT.h"
-
+#include "esp_mac.h"
 // ============================================================
 // DEVICE
 // ============================================================
 
-#define DEVICE_ID "camera_01"
+#define DEVICE_ID "B0:CB:D8:0F:E9:00"
 #define DEVICE_TYPE "ESP32-CAM"
 #define DEVICE_LOCATION "Field_A"
 #define DEVICE_FOCUS "General"
-#define FIRMWARE_VERSION "4.3.0"
+#define FIRMWARE_VERSION "4.4.1"        // >>> CHANGED (was 4.4.0)
 
 // ============================================================
 // DHT11
@@ -34,6 +34,27 @@ float lastSentTemperature = -999.0;
 float lastSentHumidity = -999.0;
 
 // ============================================================
+// SOIL MOISTURE SENSOR
+// ============================================================
+
+#define SOIL_MOISTURE_PIN 13      // GPIO13 is ADC2 on classic ESP32; ADC2 reads are unavailable/unreliable while Wi-Fi is active
+
+// Calibration values - ADJUST FOR YOUR SENSOR
+// Raw ADC value in dry air (higher = drier)
+#define SOIL_DRY_VALUE   3200
+// Raw ADC value in water / saturated soil (lower = wetter)
+#define SOIL_WET_VALUE   1200
+
+float soilMoisture = 0.0;          // percentage 0-100
+int   soilRawValue = 0;            // raw ADC reading
+
+bool  soilSensorAvailable = false;
+unsigned long lastSoilRead = 0;
+float lastSentSoilMoisture = -999.0;
+
+#define SOIL_READ_INTERVAL 2000
+
+// ============================================================
 // WIFI
 // ============================================================
 
@@ -44,9 +65,12 @@ const char* password = "olawalet075@G";
 // WEBSOCKET
 // ============================================================
 
-const char* websocketHost = "crop-disease-detector-8nqt.onrender.com";
+const char* websocketHost = "fireeyes-detector-ib01.onrender.com";
 const uint16_t websocketPort = 443;
-const char* websocketPath = "/camera-stream";
+
+// >>> NEW: MAC address and runtime-built websocket path
+String macAddress = "";       // filled in setup()  -> "3C:71:BF:12:AB:CD"
+String websocketPath = "";    // filled in setupWebSocket() -> "/camera-stream/3C:71:BF:12:AB:CD"
 
 WebSocketsClient webSocket;
 
@@ -78,14 +102,14 @@ bool streamingEnabled = false;
 
 #define FLASH_LED_PIN      4
 
-#define FRAME_SIZE FRAMESIZE_VGA
-#define JPEG_QUALITY 15
 
-// 500 ms -> ~2 FPS
+#define FRAME_SIZE FRAMESIZE_VGA
+#define JPEG_QUALITY 12
+
+// 500ms = approximately 2 FPS
 #define FRAME_INTERVAL 500
 
-#define MAX_FRAME_SIZE 120000
-
+#define MAX_FRAME_SIZE 180000
 unsigned long lastFrameTime = 0;
 
 // ============================================================
@@ -120,6 +144,8 @@ void connectWiFi();
 void setupCamera();
 void setupWebSocket();
 
+void getMacAddress();               // >>> NEW
+
 void webSocketEvent(WStype_t type, uint8_t* payload, size_t length);
 
 void sendDeviceRegistration();
@@ -143,6 +169,10 @@ void stopStreaming();
 void flashOn();
 void flashOff();
 
+// Soil moisture
+void readSoilMoisture();
+void sendSoilMoisture(bool force);
+
 // ============================================================
 // SETUP
 // ============================================================
@@ -157,6 +187,11 @@ void setup() {
     Serial.println("        SMART EYE ESP32-CAM");
     Serial.println("==========================================");
 
+    // --------------------------------------------------------
+    // MAC ADDRESS  (>>> NEW: must run before setupWebSocket)
+    // --------------------------------------------------------
+    getMacAddress();
+
     pinMode(FLASH_LED_PIN, OUTPUT);
     digitalWrite(FLASH_LED_PIN, LOW);
 
@@ -165,7 +200,7 @@ void setup() {
     // --------------------------------------------------------
 
     Serial.println();
-    Serial.println("[1/4] Initializing camera...");
+    Serial.println("[1/5] Initializing camera...");
 
     setupCamera();
 
@@ -174,7 +209,7 @@ void setup() {
     // --------------------------------------------------------
 
     Serial.println();
-    Serial.println("[2/4] Initializing DHT11...");
+    Serial.println("[2/5] Initializing DHT11...");
 
     dht.begin();
     delay(1000);
@@ -201,11 +236,46 @@ void setup() {
     }
 
     // --------------------------------------------------------
+    // SOIL MOISTURE
+    // --------------------------------------------------------
+
+    Serial.println();
+    Serial.println("[3/5] Initializing soil moisture sensor...");
+
+    analogReadResolution(12);                    // 0 - 4095
+    pinMode(SOIL_MOISTURE_PIN, INPUT);
+    delay(200);
+
+    // Take a few readings to let ADC settle
+    int initRaw = 0;
+    for (int i = 0; i < 5; i++) {
+        initRaw = analogRead(SOIL_MOISTURE_PIN);
+        delay(50);
+    }
+    soilRawValue = initRaw;
+
+    if (soilRawValue > 0 && soilRawValue < 4095) {
+
+        soilSensorAvailable = true;
+        readSoilMoisture();
+
+        Serial.println("Soil moisture sensor ready");
+        Serial.print("Raw ADC: ");   Serial.println(soilRawValue);
+        Serial.print("Moisture: ");  Serial.print(soilMoisture); Serial.println(" %");
+
+    } else {
+
+        soilSensorAvailable = false;
+        Serial.println("Soil moisture sensor not responding");
+        Serial.println("Continuing without soil sensor...");
+    }
+
+    // --------------------------------------------------------
     // WIFI
     // --------------------------------------------------------
 
     Serial.println();
-    Serial.println("[3/4] Connecting WiFi...");
+    Serial.println("[4/5] Connecting WiFi...");
 
     connectWiFi();
 
@@ -214,7 +284,7 @@ void setup() {
     // --------------------------------------------------------
 
     Serial.println();
-    Serial.println("[4/4] Connecting WebSocket...");
+    Serial.println("[5/5] Connecting WebSocket...");
 
     setupWebSocket();
 
@@ -260,12 +330,21 @@ void loop() {
     }
 
     // --------------------------------------------------------
-    // SENSOR
+    // SENSOR (DHT11)
     // --------------------------------------------------------
 
     if (now - lastSensorRead >= 2000) {
         lastSensorRead = now;
         readSensor();
+    }
+
+    // --------------------------------------------------------
+    // SENSOR (SOIL MOISTURE)
+    // --------------------------------------------------------
+
+    if (now - lastSoilRead >= SOIL_READ_INTERVAL) {
+        lastSoilRead = now;
+        readSoilMoisture();
     }
 
     // --------------------------------------------------------
@@ -303,6 +382,25 @@ void loop() {
 }
 
 // ============================================================
+// MAC ADDRESS  (>>> NEW)
+// ============================================================
+
+void getMacAddress() {
+
+    uint8_t mac[6];
+    esp_read_mac(mac, ESP_MAC_WIFI_STA);
+
+    char buf[18];
+    snprintf(buf, sizeof(buf), "%02X:%02X:%02X:%02X:%02X:%02X",
+             mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+
+    macAddress = String(buf);
+
+    Serial.print("MAC Address: ");
+    Serial.println(macAddress);
+}
+
+// ============================================================
 // WIFI
 // ============================================================
 
@@ -327,7 +425,14 @@ void connectWiFi() {
     Serial.println();
 
     if (WiFi.status() == WL_CONNECTED) {
-
+digitalWrite(FLASH_LED_PIN,  HIGH);
+delay(250);
+digitalWrite(FLASH_LED_PIN,  LOW);
+delay(250);
+digitalWrite(FLASH_LED_PIN,  HIGH);
+delay(250);
+digitalWrite(FLASH_LED_PIN,  LOW);
+delay(250);
         Serial.println("WiFi connected");
         Serial.print("IP Address: "); Serial.println(WiFi.localIP());
         Serial.print("RSSI: ");       Serial.print(WiFi.RSSI()); Serial.println(" dBm");
@@ -344,7 +449,7 @@ void connectWiFi() {
 
 void setupCamera() {
 
-    camera_config_t config;
+    camera_config_t config = {};
 
     config.ledc_channel = LEDC_CHANNEL_0;
     config.ledc_timer   = LEDC_TIMER_0;
@@ -363,6 +468,7 @@ void setupCamera() {
     config.pin_vsync = VSYNC_GPIO_NUM;
     config.pin_href  = HREF_GPIO_NUM;
 
+    // Keep the field names used by the original firmware / older ESP32 cores.
     config.pin_sscb_sda = SIOD_GPIO_NUM;
     config.pin_sscb_scl = SIOC_GPIO_NUM;
 
@@ -372,66 +478,79 @@ void setupCamera() {
     config.xclk_freq_hz = 20000000;
     config.pixel_format = PIXFORMAT_JPEG;
 
-    if (psramFound()) {
-
-        config.frame_size   = FRAME_SIZE;
-        config.jpeg_quality = JPEG_QUALITY;
-        config.fb_count     = 2;
-        config.grab_mode    = CAMERA_GRAB_LATEST;
-        config.fb_location  = CAMERA_FB_IN_PSRAM;
-
-    } else {
-
-        config.frame_size   = FRAMESIZE_QVGA;
-        config.jpeg_quality = 18;
-        config.fb_count     = 1;
-        config.grab_mode    = CAMERA_GRAB_WHEN_EMPTY;
-        config.fb_location  = CAMERA_FB_IN_DRAM;
+    if (!psramFound()) {
+        Serial.println("ERROR: PSRAM NOT FOUND.");
+        Serial.println("Check that PSRAM is enabled in the Arduino IDE board settings.");
+        while (true) {
+            delay(1000);
+        }
     }
+
+    Serial.print("Free PSRAM before camera init: ");
+    Serial.println(ESP.getFreePsram());
+
+    config.frame_size   = FRAMESIZE_QVGA;
+    config.jpeg_quality = 18;
+    config.fb_count     = 1;
+    config.grab_mode    = CAMERA_GRAB_WHEN_EMPTY;
+    config.fb_location  = CAMERA_FB_IN_PSRAM;
 
     esp_err_t result = esp_camera_init(&config);
 
     if (result != ESP_OK) {
-
         Serial.print("Camera initialization failed: 0x");
         Serial.println(result, HEX);
-
-        while (true) { delay(1000); }
+        while (true) {
+            delay(1000);
+        }
     }
 
     sensor_t* sensor = esp_camera_sensor_get();
 
-    if (sensor != nullptr) {
-
-        sensor->set_brightness(sensor, 0);
-        sensor->set_contrast(sensor, 0);
-        sensor->set_saturation(sensor, 0);
-        sensor->set_special_effect(sensor, 0);
-
-        sensor->set_whitebal(sensor, 1);
-        sensor->set_awb_gain(sensor, 1);
-        sensor->set_wb_mode(sensor, 0);
-
-        sensor->set_exposure_ctrl(sensor, 1);
-        sensor->set_aec2(sensor, 0);
-        sensor->set_ae_level(sensor, 0);
-
-        sensor->set_gain_ctrl(sensor, 1);
-        sensor->set_agc_gain(sensor, 0);
-
-        sensor->set_bpc(sensor, 0);
-        sensor->set_wpc(sensor, 1);
-
-        sensor->set_raw_gma(sensor, 1);
-        sensor->set_lenc(sensor, 1);
-        sensor->set_dcw(sensor, 1);
+    if (sensor == nullptr) {
+        Serial.println("ERROR: Camera sensor unavailable");
+        esp_camera_deinit();
+        while (true) {
+            delay(1000);
+        }
     }
 
-    Serial.println("Camera initialized successfully");
-    Serial.println("Resolution: VGA (640x480)");
-    Serial.print("JPEG Quality: ");   Serial.println(JPEG_QUALITY);
-    Serial.print("Frame interval: "); Serial.print(FRAME_INTERVAL); Serial.println(" ms");
-    Serial.print("PSRAM: ");          Serial.println(psramFound() ? "YES" : "NO");
+    sensor->set_framesize(sensor, FRAMESIZE_QVGA);
+    sensor->set_quality(sensor, 18);
+
+    sensor->set_brightness(sensor, 0);
+    sensor->set_contrast(sensor, 0);
+    sensor->set_saturation(sensor, 0);
+    sensor->set_special_effect(sensor, 0);
+
+    sensor->set_whitebal(sensor, 1);
+    sensor->set_awb_gain(sensor, 1);
+    sensor->set_wb_mode(sensor, 0);
+
+    sensor->set_exposure_ctrl(sensor, 1);
+    sensor->set_aec2(sensor, 0);
+    sensor->set_ae_level(sensor, 0);
+
+    sensor->set_gain_ctrl(sensor, 1);
+    sensor->set_agc_gain(sensor, 0);
+
+    sensor->set_bpc(sensor, 0);
+    sensor->set_wpc(sensor, 1);
+    sensor->set_raw_gma(sensor, 1);
+    sensor->set_lenc(sensor, 1);
+    sensor->set_dcw(sensor, 1);
+
+    Serial.println("==========================================");
+    Serial.println("CAMERA INITIALIZED SUCCESSFULLY");
+    Serial.println("Camera: OV2640");
+    Serial.println("Resolution: QVGA (320x240)");
+    Serial.println("JPEG quality: 18");
+    Serial.println("Frame buffers: 1");
+    Serial.println("Grab mode: CAMERA_GRAB_WHEN_EMPTY");
+    Serial.println("PSRAM: ENABLED");
+    Serial.print("Free PSRAM after camera init: ");
+    Serial.println(ESP.getFreePsram());
+    Serial.println("==========================================");
 }
 
 // ============================================================
@@ -440,7 +559,17 @@ void setupCamera() {
 
 void setupWebSocket() {
 
-    webSocket.beginSSL(websocketHost, websocketPort, websocketPath);
+    // >>> NEW: build path at runtime from MAC address
+    // Result: "/camera-stream/3C:71:BF:12:AB:CD"
+    websocketPath = String("/camera-stream/") + macAddress;
+
+    Serial.print("WebSocket URL: wss://");
+    Serial.print(websocketHost);
+    Serial.print(":");
+    Serial.print(websocketPort);
+    Serial.println(websocketPath);
+
+    webSocket.beginSSL(websocketHost, websocketPort, websocketPath.c_str());
     webSocket.onEvent(webSocketEvent);
 
     // Application-level reconnection only.
@@ -451,7 +580,7 @@ void setupWebSocket() {
     // webSocket.enableHeartbeat(...)   <-- removed on purpose
 
     webSocket.setExtraHeaders(
-        "User-Agent: SmartEye-ESP32-CAM/4.3.0"
+        "User-Agent: SmartEye-ESP32-CAM/4.4.1"
     );
 
     Serial.println("WebSocket configured");
@@ -542,10 +671,11 @@ void sendDeviceRegistration() {
 
     if (!wsConnected) return;
 
-    StaticJsonDocument<1024> doc;
+    StaticJsonDocument<1280> doc;
 
     doc["type"]            = "register";
     doc["deviceId"]        = DEVICE_ID;
+    doc["macAddress"]      = macAddress;        // >>> NEW
     doc["deviceType"]      = DEVICE_TYPE;
     doc["location"]        = DEVICE_LOCATION;
     doc["focus"]           = DEVICE_FOCUS;
@@ -558,6 +688,7 @@ void sendDeviceRegistration() {
     doc["firmwareVersion"] = FIRMWARE_VERSION;
     doc["timestamp"]       = millis();
     doc["hasSensor"]       = sensorAvailable;
+    doc["hasSoilSensor"]   = soilSensorAvailable;
     doc["resolution"]      = "VGA (640x480)";
     doc["jpegQuality"]     = JPEG_QUALITY;
     doc["frameInterval"]   = FRAME_INTERVAL;
@@ -565,6 +696,11 @@ void sendDeviceRegistration() {
     if (sensorAvailable) {
         doc["temperature"] = temperature;
         doc["humidity"]    = humidity;
+    }
+
+    if (soilSensorAvailable) {
+        doc["soilMoisture"] = soilMoisture;
+        doc["soilRaw"]      = soilRawValue;
     }
 
     String json;
@@ -628,6 +764,11 @@ void handleServerMessage(uint8_t* payload, size_t length) {
         Serial.println("==========================================");
 
         lastFrameTime = millis();
+
+        // Push an initial soil reading once registered
+        if (soilSensorAvailable) {
+            sendSoilMoisture(true);
+        }
         return;
     }
 
@@ -669,6 +810,7 @@ void handleServerMessage(uint8_t* payload, size_t length) {
     if (effectiveCommand == "flash_off")     { flashOff();             return; }
     if (effectiveCommand == "status")        { sendStatus();           return; }
     if (effectiveCommand == "get_sensor")    { sendSensorData(true);   return; }
+    if (effectiveCommand == "get_soil")      { sendSoilMoisture(true); return; }
     if (effectiveCommand == "stay_alive")    { sendHeartbeat();        return; }
 
     if (effectiveCommand == "reboot") {
@@ -708,6 +850,7 @@ void sendHeartbeat() {
 
     doc["type"]      = "ping";
     doc["deviceId"]  = DEVICE_ID;
+    doc["macAddress"] = macAddress;      // >>> NEW
     doc["timestamp"] = millis();
     doc["freeHeap"]  = ESP.getFreeHeap();
 
@@ -720,7 +863,7 @@ void sendHeartbeat() {
 }
 
 // ============================================================
-// SENSOR
+// SENSOR (DHT11)
 // ============================================================
 
 void readSensor() {
@@ -749,7 +892,7 @@ void readSensor() {
 }
 
 // ============================================================
-// SEND SENSOR DATA
+// SEND SENSOR DATA (DHT11)
 // ============================================================
 
 void sendSensorData(bool force) {
@@ -762,6 +905,7 @@ void sendSensorData(bool force) {
 
     doc["type"]        = "sensor_data";
     doc["deviceId"]    = DEVICE_ID;
+    doc["macAddress"]  = macAddress;      // >>> NEW
     doc["temperature"] = temperature;
     doc["humidity"]    = humidity;
     doc["hasSensor"]   = sensorAvailable;
@@ -784,32 +928,115 @@ void sendSensorData(bool force) {
 }
 
 // ============================================================
+// SOIL MOISTURE - READ
+// ============================================================
+
+void readSoilMoisture() {
+
+    // Average multiple samples to reduce ADC noise
+    long sum = 0;
+    const int samples = 10;
+
+    for (int i = 0; i < samples; i++) {
+        sum += analogRead(SOIL_MOISTURE_PIN);
+        delay(5);
+    }
+
+    soilRawValue = sum / samples;
+
+    // Map raw ADC to moisture percentage
+    // Higher raw value  = drier  = lower  %
+    // Lower  raw value  = wetter = higher %
+    float moisture = map(soilRawValue,
+                         SOIL_DRY_VALUE, SOIL_WET_VALUE,
+                         0, 100);
+
+    // Clamp 0 - 100
+    if (moisture < 0.0f)   moisture = 0.0f;
+    if (moisture > 100.0f) moisture = 100.0f;
+
+    soilMoisture = moisture;
+    soilSensorAvailable = true;
+
+    // Push to server only on meaningful change (>= 2%)
+    if (fabs(soilMoisture - lastSentSoilMoisture) >= 2.0f) {
+        sendSoilMoisture(false);
+    }
+}
+
+// ============================================================
+// SOIL MOISTURE - SEND
+// ============================================================
+
+void sendSoilMoisture(bool force) {
+
+    if (!wsConnected || !registered) return;
+    if (!force && !soilSensorAvailable) return;
+
+    StaticJsonDocument<384> doc;
+
+    doc["type"]          = "soil_moisture";
+    doc["deviceId"]      = DEVICE_ID;
+    doc["macAddress"]    = macAddress;      // >>> NEW
+    doc["soilMoisture"]  = soilMoisture;    // percentage
+    doc["soilRaw"]       = soilRawValue;    // raw ADC
+    doc["hasSoilSensor"] = soilSensorAvailable;
+    doc["location"]      = DEVICE_LOCATION;
+    doc["focus"]         = DEVICE_FOCUS;
+    doc["timestamp"]     = millis();
+
+    String json;
+    serializeJson(doc, json);
+
+    if (webSocket.sendTXT(json)) {
+
+        lastSentSoilMoisture = soilMoisture;
+
+        Serial.print("Soil moisture sent: ");
+        Serial.print(soilMoisture);
+        Serial.print(" % (raw ");
+        Serial.print(soilRawValue);
+        Serial.println(")");
+    }
+}
+
+// ============================================================
 // CAPTURE FRAME
 // ============================================================
 
 void captureAndSendFrame() {
 
-    if (!wsConnected || !registered) return;
+    if (!wsConnected || !registered || !streamingEnabled) {
+        return;
+    }
 
     camera_fb_t* fb = esp_camera_fb_get();
 
     if (fb == nullptr) {
-        Serial.println("Camera capture failed");
+        Serial.println("ERROR: Camera capture failed (fb == nullptr)");
+        droppedFrames++;
         return;
     }
 
     totalFrames++;
 
-    size_t frameSize = fb->len;
+    if (fb->format != PIXFORMAT_JPEG ||
+        fb->len == 0 ||
+        fb->len > MAX_FRAME_SIZE) {
 
-    if (frameSize == 0 || frameSize > MAX_FRAME_SIZE) {
+        Serial.print("Invalid frame. Format: ");
+        Serial.print(fb->format);
+        Serial.print(", size: ");
+        Serial.println(fb->len);
 
         droppedFrames++;
-        Serial.print("Frame dropped, size="); Serial.println(frameSize);
-
         esp_camera_fb_return(fb);
         return;
     }
+
+    Serial.print("Captured frame: ");
+    Serial.print(fb->len);
+    Serial.println(" bytes");
 
     bool result = webSocket.sendBIN(fb->buf, fb->len);
 
@@ -817,9 +1044,10 @@ void captureAndSendFrame() {
         sentFrames++;
     } else {
         droppedFrames++;
-        Serial.println("Failed to send frame");
+        Serial.println("WebSocket frame transmission failed");
     }
 
+    // Always return the frame buffer after transmission attempt.
     esp_camera_fb_return(fb);
 }
 
@@ -859,16 +1087,20 @@ void sendStatus() {
 
     if (!wsConnected || !registered) return;
 
-    StaticJsonDocument<768> doc;
+    StaticJsonDocument<1024> doc;   // >>> CHANGED (896 -> 1024 for MAC field)
 
     doc["type"]          = "status";
     doc["deviceId"]      = DEVICE_ID;
+    doc["macAddress"]    = macAddress;      // >>> NEW
     doc["connected"]     = wsConnected;
     doc["registered"]    = registered;
     doc["streaming"]     = streamingEnabled;
     doc["temperature"]   = temperature;
     doc["humidity"]      = humidity;
     doc["hasSensor"]     = sensorAvailable;
+    doc["soilMoisture"]  = soilMoisture;
+    doc["soilRaw"]       = soilRawValue;
+    doc["hasSoilSensor"] = soilSensorAvailable;
     doc["freeHeap"]      = ESP.getFreeHeap();
     doc["freePsram"]     = psramFound() ? ESP.getFreePsram() : 0;
     doc["rssi"]          = WiFi.RSSI();
@@ -893,6 +1125,9 @@ void printStatus() {
     Serial.println("SMART EYE STATUS");
     Serial.println("------------------------------------------");
 
+    Serial.print("MAC: ");            Serial.println(macAddress);      // >>> NEW
+    Serial.print("WS Path: ");        Serial.println(websocketPath);  // >>> NEW
+
     Serial.print("WiFi: ");        Serial.println(WiFi.status() == WL_CONNECTED ? "CONNECTED" : "DISCONNECTED");
     Serial.print("WebSocket: ");   Serial.println(wsConnected      ? "CONNECTED" : "DISCONNECTED");
     Serial.print("Registered: ");  Serial.println(registered      ? "YES"       : "NO");
@@ -907,6 +1142,12 @@ void printStatus() {
 
     Serial.print("Temperature: ");    Serial.print(temperature); Serial.println(" C");
     Serial.print("Humidity: ");       Serial.print(humidity);    Serial.println(" %");
+
+    Serial.print("Soil moisture: ");  Serial.print(soilMoisture);
+    Serial.print(" % (raw ");         Serial.print(soilRawValue);
+    Serial.print(", sensor ");        Serial.print(soilSensorAvailable ? "OK" : "N/A");
+    Serial.println(")");
+
     Serial.print("Total frames: ");   Serial.println(totalFrames);
     Serial.print("Sent frames: ");    Serial.println(sentFrames);
     Serial.print("Dropped frames: "); Serial.println(droppedFrames);
